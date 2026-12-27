@@ -108,6 +108,9 @@ Should print `ok` without prompting for a password.
 - **`mirror --delete` is destructive.** Sanity-check `DEPLOY_REMOTE` before the
   first deploy on a new project. A typo pointing at the wrong domain folder will
   wipe the wrong site.
+- **Files that only exist on the server** (password files, Google/Bing
+  verification files, certificate tokens) are kept: see the `EXCLUDES` list in
+  `deploy.sh`. Add a line there for anything else you upload by hand.
 - **`deploy.sh` refuses to run if `_site/index.html` is missing.** This catches
   the "build failed silently and `_site/` is empty" disaster, which would
   otherwise wipe the entire live site via `--delete`.

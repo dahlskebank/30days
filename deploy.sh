@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deploy local _site/ to a webhotel via lftp + SFTP key auth.
 # Usage: ./deploy.sh [LOCAL_DIR]                      (real deploy)
-#        DRY_RUN=1 ./deploy.sh [LOCAL_DIR]            (preview only, no changes)
+#        ./deploy.sh [LOCAL_DIR] --dry-run            (preview only, no changes)
+#        DRY_RUN=1 ./deploy.sh [LOCAL_DIR]            (the same)
 #
 # Requires in .env (no quotes around values):
 #   DEPLOY_HOST    e.g. login.domeneshop.no
@@ -10,7 +11,8 @@
 #   DEPLOY_KEY     path to private SSH key, e.g. /e/www/your_key
 #                  (Git Bash forward-slash form; default ~/.ssh/id_ed25519)
 #
-# WARNING: --delete removes remote files that no longer exist locally.
+# WARNING: --delete removes remote files that no longer exist locally —
+# everything except the remote-only files in the EXCLUDES list below.
 
 set -euo pipefail
 
@@ -27,7 +29,29 @@ if [ -f .env ]; then
   done < <(grep -v '^[[:space:]]*#' .env)
 fi
 
-LOCAL_DIR="${1:-_site}"
+# --- Preview or real deploy? ---------------------------------------------------
+# Asking for a preview must never end in a real deploy, so every way of asking
+# counts, and anything this script doesn't understand stops it:
+#   - DRY_RUN with any value except 0: 1, true, yes ...
+#   - --dry-run as an argument, before or after the folder.
+# PREVIEW is the one answer; everything below looks at that and nothing else.
+PREVIEW=""
+if [ -n "${DRY_RUN:-}" ] && [ "$DRY_RUN" != "0" ]; then PREVIEW=1; fi
+
+LOCAL_DIR=""
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) PREVIEW=1 ;;
+    -*) echo "deploy.sh: unknown option '$arg'. The only one is --dry-run. Nothing was deployed." >&2; exit 1 ;;
+    *)
+      if [ -n "$LOCAL_DIR" ]; then
+        echo "deploy.sh: got two folders, '$LOCAL_DIR' and '$arg'. Nothing was deployed." >&2
+        exit 1
+      fi
+      LOCAL_DIR="$arg" ;;
+  esac
+done
+LOCAL_DIR="${LOCAL_DIR:-_site}"
 
 : "${DEPLOY_HOST:?DEPLOY_HOST not set in .env}"
 : "${DEPLOY_USER:?DEPLOY_USER not set in .env}"
@@ -68,15 +92,35 @@ fi
 
 DRY_FLAG=""
 MODE_LABEL="DEPLOY"
-if [ "${DRY_RUN:-}" = "1" ]; then
+if [ -n "$PREVIEW" ]; then
   DRY_FLAG="--dry-run"
   MODE_LABEL="DRY-RUN (no changes will be made)"
 fi
+
+# --- Remote-only files: EXCLUDES ---------------------------------------------
+# mirror --delete removes every remote file that isn't in LOCAL_DIR, including
+# files that only ever exist on the server. Anything matching a pattern below is
+# left alone on BOTH sides: not deleted on the server, and not uploaded either.
+#
+#   - no '/' in a pattern: it matches that NAME in every folder.
+#   - with '/': it matches the END of the path. Never start a pattern with '/',
+#     it then matches nothing.
+#   - it only protects files inside folders that ALSO exist in LOCAL_DIR. A
+#     remote folder that is missing locally is removed whole.
+#
+# Add one line per path, then check with --dry-run: a protected file must not
+# appear in the "Removing" lines. (Same list as in dfault-boilerplate.)
+EXCLUDES=""
+EXCLUDES+=" --exclude-glob '.htpasswd*'"                   # Basic Auth password files, created on the server
+EXCLUDES+=" --exclude-glob 'google*.html'"                 # Search Console HTML verification file, uploaded by hand
+EXCLUDES+=" --exclude-glob 'BingSiteAuth.xml'"             # Bing Webmaster Tools verification file, uploaded by hand
+EXCLUDES+=" --exclude-glob '.well-known/acme-challenge/*'" # Let's Encrypt HTTP-01 tokens, if the host writes them here
 
 echo "$MODE_LABEL"
 echo "  Local : $LOCAL_DIR"
 echo "  Remote: sftp://$DEPLOY_USER@$DEPLOY_HOST$DEPLOY_REMOTE"
 echo "  Key   : $DEPLOY_KEY"
+echo "  Keep  :${EXCLUDES// --exclude-glob / }"
 echo
 
 lftp <<EOF
@@ -84,13 +128,13 @@ set cmd:fail-exit yes;
 set sftp:auto-confirm yes;
 set sftp:connect-program "ssh -a -x -i \"$DEPLOY_KEY\"";
 open sftp://$DEPLOY_USER@$DEPLOY_HOST;
-mirror --reverse --delete --verbose --no-perms --parallel=4 $DRY_FLAG "$LOCAL_DIR" "$DEPLOY_REMOTE";
+mirror --reverse --delete --verbose --no-perms --parallel=4 $EXCLUDES $DRY_FLAG "$LOCAL_DIR" "$DEPLOY_REMOTE";
 bye
 EOF
 
 echo
-if [ "${DRY_RUN:-}" = "1" ]; then
-  echo "Dry-run complete. No changes were made. Re-run without DRY_RUN=1 to deploy for real."
+if [ -n "$PREVIEW" ]; then
+  echo "Dry-run complete. No changes were made. Run it again without DRY_RUN or --dry-run to deploy for real."
 else
   echo "Deploy complete."
 fi
