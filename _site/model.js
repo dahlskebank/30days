@@ -1,7 +1,9 @@
 /* ============================================================
-   model.js — date math, tier stats, streak, protocol derivation.
+   model.js — date math, tier stats, loadout history, streak,
+   protocol derivation, the swipe commit rule.
    Pure functions only: nothing in here touches the DOM or
-   localStorage, so every rule can be tested from the console.
+   localStorage, so every rule can be tested — from the console,
+   or with the tests in tests/ (node --test).
    ============================================================ */
 
 export const DAY_MS = 86400000;
@@ -107,12 +109,88 @@ export function tierTasks(groups, tier){ return allTasks(groups).filter(t => t.t
 
 export function doneSet(state, key){ return new Set(state.log[key] || []); }
 
+/* ---------- loadout history ----------
+   A loadout change applies from the day it is made, never to days already
+   lived. Without this, adding one core task on day 12 graded days 1–11
+   against the new loadout: every past day dropped below 100% and a clean
+   protocol showed FAILED.
+
+   Two optional fields on a task carry the history:
+     since: "YYYY-MM-DD"                   first day the task counts
+     past:  [{ until: "YYYY-MM-DD", tier }] the tier it had on days BEFORE
+                                            `until`, oldest first
+   `tier` is always the tier today. A task with neither field (every task
+   saved before this existed) counts on every day with its current tier,
+   which is exactly how the app behaved before. Keys are "YYYY-MM-DD", so
+   comparing them as strings compares them as dates. */
+
+/* The task's tier on day `key`, or null if the task didn't exist yet. */
+export function tierOn(task, key){
+	if (task.since && key < task.since) return null;
+	for (const p of task.past || []){
+		if (key < p.until) return p.tier;
+	}
+	return task.tier;
+}
+
+/* What "+ Add task" creates: it counts from today on. */
+export function newTask(todayKey, label = "New task", tier = "core"){
+	return { id: genId(), label, tier, since: todayKey };
+}
+
+/* Change a task's tier from today on; days before today keep the old one. */
+export function setTier(task, tier, todayKey){
+	if (tier === task.tier) return;
+	/* added today: there are no earlier days to protect */
+	const existedBefore = !task.since || task.since < todayKey;
+	if (existedBefore){
+		const past = task.past || [];
+		const last = past[past.length - 1];
+		if (last && last.until === todayKey){
+			/* changed again today: `last` already holds the tier from before
+			   today. Cycling back to that tier undoes today's change. */
+			if (last.tier === tier) past.pop();
+		} else {
+			past.push({ until: todayKey, tier: task.tier });
+		}
+		if (past.length) task.past = past;
+		else delete task.past;
+	}
+	task.tier = tier;
+}
+
+/* Pull dates later than today back to today. Moving the rollover hour
+   later can move "today" back a day, which would otherwise hide a task
+   added this morning until tomorrow. Also called on every load, so a
+   wrong device clock can't leave a task stuck in the future. */
+export function clampLoadoutDates(groups, todayKey){
+	for (const t of allTasks(groups)){
+		if (t.since && t.since > todayKey) t.since = todayKey;
+		if (!t.past) continue;
+		let prev = t.since || "";
+		t.past = t.past
+			.map(p => p.until > todayKey ? { ...p, until: todayKey } : p)
+			/* an entry that ends on or before the one before it (or before the
+			   task existed) can never apply to any day: drop it */
+			.filter(p => {
+				if (p.until <= prev) return false;
+				prev = p.until;
+				return true;
+			});
+		if (!t.past.length) delete t.past;
+	}
+}
+
 /* Per-day stats. Charge % = coreDone / coreTotal; bonus and passive never
-   move it. Deleted tasks stop counting: only ids that still exist in the
-   loadout are tallied, even though the log keeps the raw check-offs. */
+   move it. Each task is graded with its tier ON THAT DAY (tierOn), and a
+   task added later doesn't count at all. Deleted tasks stop counting: only
+   ids that still exist in the loadout are tallied, even though the log
+   keeps the raw check-offs. */
 export function dayStats(state, key){
 	const done = doneSet(state, key);
-	const tasks = allTasks(state.groups);
+	const tasks = allTasks(state.groups)
+		.map(t => ({ id: t.id, tier: tierOn(t, key) }))
+		.filter(t => t.tier !== null);
 	const count = tier => {
 		const list = tasks.filter(t => t.tier === tier);
 		return { total: list.length, done: list.filter(t => done.has(t.id)).length };
@@ -254,12 +332,26 @@ export function protocolWindow(state, prot){
 	return { startD, endD };
 }
 
+/* ---------- backup summary ----------
+   What a state holds, in numbers a person can check: the import confirm
+   shows it for the data on the device and for the backup about to replace
+   it. A day with every task unchecked again is not a logged day. */
+export function backupSummary(state){
+	const days = Object.keys(state.log).filter(k => state.log[k].length > 0).sort();
+	return {
+		days: days.length,
+		protocols: state.protocols.length,
+		last: days.length ? days[days.length - 1] : null,
+	};
+}
+
 /* ---------- restore standard loadout (SPEC §5) ----------
    Re-adds any missing std_* tasks into their std_g_* groups (recreating
    groups if deleted), preserves user's tier changes for tasks that still
-   exist, never touches custom tasks, never duplicates. */
+   exist, never touches custom tasks, never duplicates. A re-added task
+   counts from today on, like any new task (see loadout history). */
 // VERIFY: restore standard re-adds deleted std_* tasks, keeps custom tasks, no duplicates
-export function restoreStandard(state){
+export function restoreStandard(state, todayKey){
 	const existingIds = new Set(allTasks(state.groups).map(t => t.id));
 	let added = 0;
 	for (const std of stdGroups()){
@@ -270,11 +362,37 @@ export function restoreStandard(state){
 		}
 		for (const task of std.tasks){
 			if (!existingIds.has(task.id)){
-				group.tasks.push({ ...task });
+				group.tasks.push({ ...task, since: todayKey });
 				existingIds.add(task.id);
 				added++;
 			}
 		}
 	}
 	return added;
+}
+
+/* ---------- swipe commit rule ----------
+   Which tab a released horizontal swipe lands on. Not tier/date logic, but
+   it lives here because this is the one module with no DOM in it, so the
+   rule can be tested (tests/swipe.test.mjs); app.js feeds it the gesture.
+     index  tab the drag started on      dx     px moved (negative = left,
+     width  viewport width in px                towards the next tab)
+     count  number of tabs               vel    px/ms at release
+   A fast flick decides on its own, but only when it goes the way the drag
+   went: dragging towards one neighbour and flicking back means "never
+   mind", so it snaps back instead of jumping to the OTHER neighbour. When
+   the finger is back about where it started, the flick alone decides.
+   Otherwise the drag must cover 22% of the width to move. */
+const FLICK = 0.45;      /* px/ms */
+const COMMIT = 0.22;     /* share of the width */
+const NEAR_START = 9;    /* px — the same slop app.js waits for before a drag counts */
+export function swipeTarget({ index, dx, vel, width, count }){
+	let target = index;
+	if (Math.abs(vel) > FLICK){
+		const sameWay = Math.sign(vel) === Math.sign(dx);
+		if (sameWay || Math.abs(dx) < NEAR_START) target = index + (vel < 0 ? 1 : -1);
+	} else if (Math.abs(dx) > width * COMMIT){
+		target = index + (dx < 0 ? 1 : -1);
+	}
+	return Math.max(0, Math.min(count - 1, target));
 }

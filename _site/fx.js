@@ -33,10 +33,19 @@ export function isEnabled(){ return enabled; }
 /* ---------- decode text (SPEC §9) ----------
    View titles only; chars scramble into place over ~300ms. */
 const GLYPHS = "!<>-_\\/[]{}—=+*^?#";
+/* element → { timer, text } of the decode running on it. The real text is
+   kept here because mid-scramble the element's textContent is glyph soup:
+   a second decode reading it would settle on the soup for good. */
 const decodeTimers = new WeakMap();
 export function decode(el, finalText){
-	const text = finalText !== undefined ? finalText : el.textContent;
-	if (decodeTimers.has(el)) clearInterval(decodeTimers.get(el));
+	const running = decodeTimers.get(el);
+	const text = finalText !== undefined ? finalText
+		: running ? running.text
+		: el.textContent;
+	if (running){
+		clearInterval(running.timer);
+		decodeTimers.delete(el);
+	}
 	if (!enabled){ el.textContent = text; return; }
 	const frames = 9, step = 33; /* ≈ 300ms */
 	let frame = 0;
@@ -55,14 +64,15 @@ export function decode(el, finalText){
 		}
 		el.textContent = out;
 	}, step);
-	decodeTimers.set(el, timer);
+	decodeTimers.set(el, { timer, text });
 }
 
 /* Stop a pending decode on an element — renderers call this before writing
    a new value so a mid-scramble decode can't overwrite fresh text. */
 export function cancelDecode(el){
-	if (decodeTimers.has(el)){
-		clearInterval(decodeTimers.get(el));
+	const running = decodeTimers.get(el);
+	if (running){
+		clearInterval(running.timer);
 		decodeTimers.delete(el);
 	}
 }

@@ -76,6 +76,18 @@ kiande.com/
 - After changing `sw.js`-cached files, bump the `CACHE` version constant in
   `sw.js` so the service worker picks up the new shell.
 
+## Tests
+
+The pure logic (`model.js`, `storage.js`'s import/normalize, `fx.decode`) has
+tests in `tests/`, on Node's built-in test runner — no packages, no
+`package.json`, nothing to install. From the project root:
+
+```
+node --test
+```
+
+`tests/` sits outside `_site/`, so it is never deployed.
+
 ## Google Analytics
 
 The GA4 snippet in `index.html` is gated behind a `gaId` constant near the

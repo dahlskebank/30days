@@ -62,6 +62,12 @@ kiande.com (Domeneshop shared hosting, Apache).
 name, tasks:[{id,label,tier:core|bonus|passive}]}], log:{"YYYY-MM-DD":[taskId]},
 protocols:[{id,start,archived?,aborted?}], earliest, lastBackupNudge }`
 Std tasks carry fixed `std_*` ids so "Restore standard" can merge.
+Since v1.2.9 a task may also carry `since:"YYYY-MM-DD"` (first day it
+counts) and `past:[{until,tier}]` (its tier on days before `until`): a
+loadout change applies from the day it is made, never to days already
+lived. Tasks without them count on every day. See model.js → "loadout
+history". Schema stays 1 on purpose: an older cached build only drops the
+fields, while a schema bump would make it stash the data and start fresh.
 "Today" = now − rolloverHour, wall-clock math (DST-safe).
 
 ## Local dev

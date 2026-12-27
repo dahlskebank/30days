@@ -5,7 +5,7 @@
    PHP+SQLite sync endpoint on the same host (phase 2 — not built).
    ============================================================ */
 
-import { defaultState, keyOf, effectiveToday } from "./model.js";
+import { defaultState, keyOf, effectiveToday, clampLoadoutDates } from "./model.js";
 
 const KEY = "thirtyDaysOfDahl.v1";
 export const STORAGE_KEY = KEY; /* app.js listens for cross-instance `storage` events on this */
@@ -31,6 +31,23 @@ function migrate(state){
 }
 
 const TIERS = new Set(["core", "bonus", "passive"]);
+const DATE_KEY = /^\d{4}-\d{2}-\d{2}$/;
+
+/* A task's loadout history (see model.js → "loadout history"): keep the
+   well-formed parts, drop the rest. Spread into the task object, so a task
+   without history gets no keys at all — not `since: undefined`. */
+function taskHistory(t){
+	const out = {};
+	if (typeof t.since === "string" && DATE_KEY.test(t.since)) out.since = t.since;
+	if (Array.isArray(t.past)){
+		const past = t.past
+			.filter(p => p && typeof p.until === "string" && DATE_KEY.test(p.until) && TIERS.has(p.tier))
+			.map(p => ({ until: p.until, tier: p.tier }))
+			.sort((a, b) => a.until < b.until ? -1 : a.until > b.until ? 1 : 0);
+		if (past.length) out.past = past;
+	}
+	return out;
+}
 
 /* Coerce a parsed object into a valid state, or throw with a human
    message. Used by both load() (lenient: repairs) and importJSON()
@@ -57,6 +74,7 @@ function normalize(raw){
 				id: String(t.id || "t" + Math.random().toString(36).slice(2, 8)),
 				label: String(t.label || "Task"),
 				tier: TIERS.has(t.tier) ? t.tier : "core",
+				...taskHistory(t),
 			})) : [],
 		})),
 		log: {},
@@ -83,6 +101,7 @@ function normalize(raw){
 		const first = Object.keys(s.log).sort()[0];
 		s.earliest = first || todayKey;
 	}
+	clampLoadoutDates(s.groups, todayKey);
 	return s;
 }
 
@@ -174,7 +193,9 @@ export function importJSON(text){
 }
 
 /* Ask the browser to protect localStorage from eviction (SPEC §11).
-   Called once on first run; failing silently is fine. */
+   app.js calls it on first run, on every launch as an installed app and
+   right after install. Asks only while not yet granted; failing silently
+   is fine. */
 export async function requestPersist(){
 	try {
 		if (navigator.storage && navigator.storage.persist){

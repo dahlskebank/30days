@@ -35,6 +35,12 @@ import {
 	protocolWindow,
 	restoreStandard,
 	tierTasks,
+	tierOn,
+	newTask,
+	setTier,
+	clampLoadoutDates,
+	backupSummary,
+	swipeTarget,
 } from "./model.js";
 import {
 	blip,
@@ -43,15 +49,20 @@ import {
 } from "./sound.js";
 import * as fx from "./fx.js";
 
-const APP_VERSION = "v1.2.8";
+const APP_VERSION = "v1.2.9";
 
 /* ---------- state ---------- */
 let state = storage.load();
 const firstRun = !state;
-if (firstRun) {
-	state = storage.seed();
+if (firstRun) state = storage.seed();
+/* Ask the browser to protect the log from eviction (SPEC §11). The first
+   run is usually a plain browser visit, where Chrome says no, so asking only
+   then left an installed app's only copy of the log evictable. Chrome says
+   yes to an installed app, so ask on every launch as one too (and from the
+   appinstalled handler below). Not on every tab visit: Firefox answers this
+   with a permission prompt. requestPersist() does nothing once granted. */
+if (firstRun || matchMedia("(display-mode: standalone)").matches)
 	storage.requestPersist();
-}
 
 const TAB_IDS = ["today", "prot", "cal"];
 let tabIndex = 0;
@@ -60,6 +71,12 @@ let editingKey = null; /* day the editor overlay has open */
 let lastRenderedDay = null;
 let nudgeShown = false;
 let deferredInstall = null; /* captured beforeinstallprompt event */
+/* The System "Install app" row is switched OFF (it mostly told people how to
+   install). While it is off the app must NOT capture beforeinstallprompt:
+   capturing it suppresses Chrome's own install banner, and with no row to
+   fire the captured prompt, nobody was offered an install at all. Set true
+   to bring the row back: it shows, and the app takes over the prompt again. */
+const INSTALL_ROW = false;
 
 /* ---------- tiny DOM helpers ---------- */
 const $ = (id) => document.getElementById(id);
@@ -307,14 +324,15 @@ function initSwipe() {
 		drag = null;
 		track.classList.remove("dragging");
 		if (!d.decided || !d.horizontal) return; /* transform was never touched */
-		const dx = e.clientX - d.startX;
-		let target = tabIndex;
-		/* flick velocity decides the direction when it triggers the commit —
-		   a sharp flick BACK after a small drag must cancel, not advance */
-		if (Math.abs(d.vel) > 0.45) target = tabIndex + (d.vel < 0 ? 1 : -1);
-		else if (Math.abs(dx) > d.width * 0.22)
-			target = tabIndex + (dx < 0 ? 1 : -1);
-		target = Math.max(0, Math.min(TAB_IDS.length - 1, target));
+		/* the rule itself (flick vs distance, a flick back cancels) lives in
+		   model.js → swipeTarget, where it is tested */
+		const target = swipeTarget({
+			index: tabIndex,
+			dx: e.clientX - d.startX,
+			vel: d.vel,
+			width: d.width,
+			count: TAB_IDS.length,
+		});
 		if (target === tabIndex) applyTrack(); /* snap back */
 		else showTab(target);
 	});
@@ -450,31 +468,42 @@ function updateMolten(fromZero) {
 			: "none";
 }
 
+/* A group's tasks as they were on day `key`: tasks added later are left
+   out, and each carries the tier it had that day — so the day editor shows
+   exactly what dayStats grades (model.js → loadout history). On Today this
+   is simply every task with its current tier. */
+function tasksOn(group, key) {
+	return group.tasks
+		.map((t) => ({ t, tier: tierOn(t, key) }))
+		.filter((x) => x.tier !== null);
+}
+
 /* One task-group block; used by Today (live) and the day editor (!live). */
 function groupEl(group, key, live) {
 	const done = new Set(state.log[key] || []);
+	const tasks = tasksOn(group, key);
 	const wrap = document.createElement("section");
 	wrap.className = "group";
 
 	const head = document.createElement("div");
 	head.className = "group-head";
-	const n = group.tasks.filter((t) => done.has(t.id)).length;
-	head.innerHTML = `<span class="name">${esc(group.name)}</span><span class="frac">${n} / ${group.tasks.length}</span>`;
+	const n = tasks.filter(({ t }) => done.has(t.id)).length;
+	head.innerHTML = `<span class="name">${esc(group.name)}</span><span class="frac">${n} / ${tasks.length}</span>`;
 	wrap.appendChild(head);
 
-	group.tasks.forEach((t) => {
+	tasks.forEach(({ t, tier }) => {
 		const isDone = done.has(t.id);
 		const btn = document.createElement("button");
 		btn.className = "task";
 		btn.dataset.done = isDone;
-		btn.dataset.tier = t.tier;
+		btn.dataset.tier = tier;
 		btn.dataset.taskId = t.id;
 		btn.setAttribute("aria-pressed", isDone);
 		/* tier lives in the triangle itself, no text tags: core = gold
 		   outline, bonus = gold outline + micro-hex at the corner (hex =
 		   overcharge per the symbol grammar), passive = faint grey outline */
 		btn.innerHTML =
-			`<span class="mark">${t.tier === "bonus" ? '<i class="mhex"></i>' : ""}</span>` +
+			`<span class="mark">${tier === "bonus" ? '<i class="mhex"></i>' : ""}</span>` +
 			`<span class="label">${esc(t.label)}</span>`;
 		btn.addEventListener("click", () => onToggleTask(key, t, group, live));
 		wrap.appendChild(btn);
@@ -505,10 +534,11 @@ function onToggleTask(key, task, group, live) {
 		before.bonusDone < before.bonusTotal &&
 		after.bonusDone === after.bonusTotal;
 	const doneSet = new Set(arr);
+	const sectionTasks = tasksOn(group, key); /* the group as it was that day */
 	const sectionComplete =
 		nowDone &&
-		group.tasks.length > 0 &&
-		group.tasks.every((t) => doneSet.has(t.id));
+		sectionTasks.length > 0 &&
+		sectionTasks.every(({ t }) => doneSet.has(t.id));
 
 	/* the perfect day: every task in every tier checked — outranks all
 	   other sound events when the final checkmark lands */
@@ -907,7 +937,10 @@ function renderDayHud(key) {
 
 	const host = $("dhTasks");
 	host.innerHTML = "";
-	state.groups.forEach((g) => host.appendChild(groupEl(g, key, false)));
+	/* skip groups that had no tasks yet on that day */
+	state.groups
+		.filter((g) => tasksOn(g, key).length > 0)
+		.forEach((g) => host.appendChild(groupEl(g, key, false)));
 }
 function closeDayHud() {
 	if ($("dayHud").hidden) return;
@@ -966,7 +999,7 @@ function renderLoadout() {
 			{ yes: "Restore" },
 		);
 		if (!ok) return;
-		const added = restoreStandard(state);
+		const added = restoreStandard(state, todayKey());
 		persist();
 		renderLoadout();
 		toast(
@@ -1074,7 +1107,9 @@ function loadoutGroupEl(g, gi) {
 		tier.textContent = t.tier.toUpperCase();
 		tier.setAttribute("aria-label", "Cycle tier: core, bonus, passive");
 		tier.addEventListener("click", () => {
-			t.tier = TIER_CYCLE[t.tier] || "core";
+			/* setTier, not a plain assignment: the new tier applies from today,
+			   days already lived keep the tier they were graded with */
+			setTier(t, TIER_CYCLE[t.tier] || "core", todayKey());
 			tier.dataset.tier = t.tier;
 			tier.textContent = t.tier.toUpperCase();
 			persist();
@@ -1114,7 +1149,8 @@ function loadoutGroupEl(g, gi) {
 	add.className = "addbtn";
 	add.textContent = "+ Add task";
 	add.addEventListener("click", () => {
-		g.tasks.push({ id: genId(), label: "New task", tier: "core" });
+		/* stamped with today: it counts from today on, never on days already lived */
+		g.tasks.push(newTask(todayKey()));
 		persist();
 		blip("ui");
 		renderLoadout();
@@ -1220,10 +1256,9 @@ function renderSystem() {
 			<div class="mt"><b>Reset protocol</b><small>testing helper — removes the run entirely</small></div>
 		</button>
 
-		<!-- Install row HIDDEN (it mostly just told people HOW to install;
-		     the browser's own prompt does the job) — kept wired for the
-		     future: delete the hidden attr to bring it back -->
-		<button class="menu-row" id="sysInstallRow" hidden>
+		<!-- Install row: shown only when INSTALL_ROW is true (top of this
+		     file). Off, it is hidden and Chrome's own banner does the job -->
+		<button class="menu-row" id="sysInstallRow" ${INSTALL_ROW ? "" : "hidden"}>
 			<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2"/><path d="M12 18h.01"/></svg>
 			<div class="mt"><b>Install app</b><small>${installSubtitle()}</small></div>
 		</button>
@@ -1253,6 +1288,9 @@ function renderSystem() {
 		if (h > 23) h = 23;
 		e.target.value = h;
 		state.rolloverHour = h;
+		/* a later rollover can move "today" back a day: a task added this
+		   morning must not end up dated tomorrow and vanish from Today */
+		clampLoadoutDates(state.groups, todayKey());
 		persist();
 		renderAll();
 		toast(`Rollover set to ${String(h).padStart(2, "0")}:00`);
@@ -1445,23 +1483,47 @@ function exportBackup() {
 	toast("Backup downloaded");
 }
 
+/* "42 logged days, last 20 Nov 2026 · 1 protocol" */
+function describeSummary(sum) {
+	if (!sum.days && !sum.protocols) return "nothing logged";
+	const days =
+		`${sum.days} logged day${sum.days === 1 ? "" : "s"}` +
+		(sum.last ? `, last ${fmtShort(dateOf(sum.last))}` : "");
+	return `${days} · ${sum.protocols} protocol${sum.protocols === 1 ? "" : "s"}`;
+}
+
 // VERIFY: export → wipe → import round-trips identical state
 function importBackup(file) {
 	const reader = new FileReader();
-	reader.onload = () => {
+	reader.onload = async () => {
+		let incoming;
 		try {
-			state = storage.importJSON(reader.result);
-			const saved = persist();
-			calCursor = null;
-			applySettings();
-			renderAll();
-			refreshOpenPanels();
-			/* don't let a success toast clobber persist()'s failure toast —
-			   an unsaved restore silently reverts on the next launch */
-			if (saved) toast("Backup restored");
+			incoming = storage.importJSON(reader.result);
 		} catch (err) {
 			toast(err.message || "That file isn't a valid backup");
+			return;
 		}
+		/* importing replaces EVERYTHING on this device in one go, so it asks
+		   first, like wipe does: picking last month's backup by mistake would
+		   otherwise erase every day logged since. Both sides are summarized
+		   so the wrong file is easy to spot. Nothing is saved until yes. */
+		const ok = await confirmHud(
+			"Import backup",
+			`This device: ${describeSummary(backupSummary(state))}. ` +
+				`Backup: ${describeSummary(backupSummary(incoming))}. ` +
+				`Importing replaces everything on this device. There is no undo.`,
+			{ danger: true, yes: "Replace" },
+		);
+		if (!ok) return;
+		state = incoming;
+		const saved = persist();
+		calCursor = null;
+		applySettings();
+		renderAll();
+		refreshOpenPanels();
+		/* don't let a success toast clobber persist()'s failure toast —
+		   an unsaved restore silently reverts on the next launch */
+		if (saved) toast("Backup restored");
 	};
 	reader.onerror = () => toast("Could not read that file");
 	reader.readAsText(file);
@@ -1708,14 +1770,17 @@ function init() {
 		e.target.value = "";
 	});
 
-	/* PWA install: capture the browser's prompt so the System row can fire it */
+	/* PWA install: capture the browser's prompt so the System row can fire it.
+	   Row off → leave the event alone, so Chrome shows its own banner. */
 	window.addEventListener("beforeinstallprompt", (e) => {
+		if (!INSTALL_ROW) return;
 		e.preventDefault();
 		deferredInstall = e;
 		if (isOpen("systemPanel")) renderSystem();
 	});
 	window.addEventListener("appinstalled", () => {
 		deferredInstall = null;
+		storage.requestPersist(); /* installed now — Chrome will say yes */
 		toast("Installed — Protocol is on your home screen");
 	});
 
