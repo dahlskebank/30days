@@ -99,6 +99,12 @@ GA4 property for kiande.com and paste the `G-XXXXXXXXXX` id there to enable.
 The service worker uses a versioned cache-first strategy: bump `CACHE` in
 `sw.js` with every deploy or returning phones will keep the old shell.
 
+Deploy with `./deploy.sh _site` (preview first with `DRY_RUN=1`). It uploads
+in two steps: everything else, a two-minute wait, then the pages and `sw.js`,
+and ends by checking what browsers get. The tools in `deploy.sh` and
+`scripts/` come from dfault-boilerplate. They are dev tools only: nothing in
+`scripts/` is ever deployed. Full guide: [docs/deploy.md](docs/deploy.md).
+
 ## Version
 
 App version lives in one place: the `APP_VERSION` constant in `app.js`

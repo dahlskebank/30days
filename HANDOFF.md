@@ -84,10 +84,16 @@ fields, while a schema bump would make it stash the data and start fresh.
 
 ## Deploy (Domeneshop)
 
-- `./deploy.sh _site` (lftp mirror --reverse --delete). Host, user, remote
-  path and key live in the local `.env` only (keys listed in `.env.example`) —
-  never write them into tracked files: this repo is public.
-  ALWAYS `DRY_RUN=1 ./deploy.sh _site` first.
+- Full guide: `docs/deploy.md`. Since 2026-12-27 the deploy tools are
+  dfault-boilerplate v1.7.0's (two steps: files, 120 s wait, then pages +
+  sw.js, then a check of what browsers get), plus `scripts/site-data.js`
+  and one `sw.js` line in deploy.sh.
+- Daniel: `DRY_RUN=1 ./deploy.sh _site`, then `./deploy.sh _site`
+  (lftp; deletes what's gone). Claude: `node scripts/deploy-batch.mjs _site`
+  → `bash _temp/deploy/upload.sh` (sftp, additive, never deletes).
+  Host, user, remote path and key live in the local `.env` only (keys
+  listed in `.env.example`) — never write them into tracked files: this
+  repo is public.
 - Bump `CACHE` in sw.js (and `APP_VERSION` in app.js + footVersion in
   index.html) per deploy.
 - HTTP caching is currently DISABLED in `.htaccess` (global no-cache)
